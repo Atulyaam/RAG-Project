@@ -4,7 +4,7 @@ import {
   llm,
   embedText,
   closeConnections,
-} from "./02_config";
+} from "./02_config.js";
 
 async function testingConnection() {
   console.log("Testing all Conections....\n");

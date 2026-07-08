@@ -9,9 +9,9 @@
 // 4. Raw data → Gemini → natural language answer
 // =====================================================================
 
-import { driver, llm } from "./2_config.js";
+import { driver, llm, extractText } from "./02_config.js";
 import { createQueryPlan } from "./10_queryPlanner.js";
-import { buildCypher } from "./8_cypherTemplates.js";
+import { buildCypher } from "./08_cypherTemplates.js";
 
 async function handleFactualQuery(query) {
   // Step 1: Gemini creates a plan
@@ -69,16 +69,7 @@ ${records.length > 50 ? `\n... and ${records.length - 50} more results` : ""}`;
     { role: "human", content: responsePrompt },
   ]);
 
-  // LangChain with thinking models may return array of blocks or string
-  let answer = response.content;
-  if (Array.isArray(answer)) {
-    // Filter out thinking blocks, keep only text blocks
-    answer = answer
-      .filter((block) => typeof block === "string" || block.type === "text")
-      .map((block) => (typeof block === "string" ? block : block.text))
-      .join("\n");
-  }
-  return answer.trim();
+  return extractText(response.content);
 }
 
 export { handleFactualQuery };

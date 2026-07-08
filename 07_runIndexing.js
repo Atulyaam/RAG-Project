@@ -11,10 +11,11 @@
 // No separate PDF parsing needed — Gemini reads PDF directly!
 // =====================================================================
 
-import { extractAllEntities } from "./4_entityExtractor.js";
-import { buildGraph } from "./5_graphBuilder.js";
-import { buildVectorStore } from "./6_vectorStore.js";
-import { closeConnections } from "./2_config.js";
+import { extractAllEntities } from "./04_entityExtractor.js";
+import { buildGraph } from "./05_graphBuilder.js";
+import { buildVectorStore } from "./06_vectorStore.js";
+import { closeConnections } from "./02_config.js";
+import fs from "fs";
 
 async function runIndexing(pdfPath) {
   console.log("===========================================");
@@ -25,19 +26,29 @@ async function runIndexing(pdfPath) {
 
   try {
     // ── STEP 1: Upload PDF + Extract Entities (Gemini) ──
-    // Uploads PDF once, then asks for 50 movies per request
-    // 1000 movies ÷ 50 = 20 API calls (not 1000!)
-    console.log("── STEP 1: Extracting Entities (Gemini + PDF Upload) ──");
-    const entities = await extractAllEntities(pdfPath);
+    // Skips extraction if cache file already exists (resume support)
+    const CACHE_FILE = "./data/entities_cache.json";
+    let entities;
+
+    if (fs.existsSync(CACHE_FILE)) {
+      console.log(`⏭️  Loading entities from cache: ${CACHE_FILE}`);
+      entities = JSON.parse(fs.readFileSync(CACHE_FILE, "utf-8"));
+      console.log(`✅ Loaded ${entities.length} entities from cache.\n`);
+    } else {
+      console.log("── STEP 1: Extracting Entities (Gemini + PDF Upload) ──");
+      entities = await extractAllEntities(pdfPath);
+      fs.writeFileSync(CACHE_FILE, JSON.stringify(entities, null, 2));
+      console.log(`💾 Entities cached to ${CACHE_FILE}`);
+    }
 
     // ── STEP 2: Build Neo4j Graph ──
     console.log("\n── STEP 2: Building Graph (Neo4j) ──");
     await buildGraph(entities);
 
     // ── STEP 3: Build Vector Store ──
-    //  Bettter ho sakta th hai,m baaki cases mein atak jaayega
-    console.log("\n── STEP 3: Building Vector Store (Pinecone) ──");
-    await buildVectorStore(entities);
+    // Reads the PDF directly, chunks it, embeds each chunk, and stores in Pinecone.
+    console.log("\n── STEP 3: Building Vector Store (PDF → Pinecone) ──");
+    await buildVectorStore(pdfPath);
 
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log("\n===========================================");

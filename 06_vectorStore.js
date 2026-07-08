@@ -1,82 +1,156 @@
 // =====================================================================
-// 6_vectorStore.js — STEP 4: Movie Text → Embedding → Pinecone
+// 06_vectorStore.js — STEP 3: PDF Chunks → Embeddings → Pinecone
 // =====================================================================
 //
-// Vector DB stores MEANING, not facts.
-// It answers:  "Movies LIKE this" ✅
-// It does NOT: "Who directed this?" ❌ (that's Neo4j's job)
+// WHY embed the PDF directly instead of entity descriptions?
+//   Entity text = clean but loses original wording & context.
+//   PDF chunks  = raw source text — preserves every detail.
 //
-// How embeddings work:
-//   Text → Gemini → [0.3, 0.8, 0.1, ...] (768 numbers)
-//   Similar texts → similar numbers → close in space
+// CHUNKING STRATEGY:
+//   Each movie in the PDF is already separated by "----------" lines.
+//   We use those natural movie-block boundaries as chunks.
+//   Each chunk = one movie's full raw text from the PDF.
 //
-// Each movie becomes one vector with metadata in Pinecone.
-// Pinecone index must have: dimensions=768, metric=cosine
+// PINECONE RECORD:
+//   id:     "chunk-0001", "chunk-0002", ...
+//   values: 3072-dim Gemini embedding vector
+//   metadata:
+//     text       – the raw chunk text (used for LLM context)
+//     chunkIndex – position in the PDF
+//     charCount  – length of the chunk
+//
+// NOTE: Pinecone index must have: dimensions=3072, metric=cosine
 // =====================================================================
 
-import { embedTexts, pineconeIndex } from "./2_config.js";
+import fs from "fs";
+import pdf from "pdf-parse";
+import { embedText, pineconeIndex } from "./02_config.js";
 
-// Create a clean text description for embedding
-// Raw PDF text has noise. Clean text embeds better.
-function createEmbeddingText(entity) {
-  const parts = [
-    `${entity.movie.title} is a ${entity.genres.join(", ")} movie released in ${entity.movie.year}.`,
-    `Directed by ${entity.director.name}.`,
-    `Starring ${entity.actors.join(", ")}.`,
-    `The movie explores themes of ${entity.themes.join(", ")}.`,
-  ];
-  if (entity.awards.length > 0) {
-    parts.push(`Awards: ${entity.awards.join(", ")}.`);
+// ── Step 1: Parse PDF into chunks ────────────────────────────────────
+
+/**
+ * Parse the PDF and split it into natural movie-block chunks.
+ * The PDF uses "----------" (10+ dashes) as separators between movies.
+ * Falls back to fixed-size word chunking if no separators are found.
+ */
+async function chunkPDF(pdfPath, { maxChunkWords = 300 } = {}) {
+  console.log(`\n📄 Parsing PDF: ${pdfPath}`);
+  const dataBuffer = fs.readFileSync(pdfPath);
+  const pdfData = await pdf(dataBuffer);
+  const rawText = pdfData.text;
+
+  console.log(`   Pages: ${pdfData.numpages}, Characters: ${rawText.length.toLocaleString()}`);
+
+  // Try natural movie-block splitting first (separator = 10+ dashes)
+  const blocks = rawText
+    .split(/-{10,}/)
+    .map((b) => b.trim())
+    .filter((b) => b.length > 50); // skip tiny fragments
+
+  if (blocks.length > 10) {
+    console.log(`   ✅ Split into ${blocks.length} natural movie blocks`);
+    return blocks.map((text, i) => ({ text, chunkIndex: i }));
   }
-  return parts.join(" ");
+
+  // Fallback: fixed-size word chunking
+  console.log(`   ℹ️  No separators found — using fixed ${maxChunkWords}-word chunks`);
+  const words = rawText.split(/\s+/);
+  const chunks = [];
+  for (let i = 0; i < words.length; i += maxChunkWords) {
+    const text = words.slice(i, i + maxChunkWords).join(" ").trim();
+    if (text.length > 50) {
+      chunks.push({ text, chunkIndex: chunks.length });
+    }
+  }
+  console.log(`   ✅ Created ${chunks.length} word-based chunks`);
+  return chunks;
 }
 
-// Store all movie embeddings in Pinecone
-async function buildVectorStore(entities) {
-  console.log(`\n📐 Building vector store for ${entities.length} movies...\n`);
+// ── Step 2: Embed chunks + store in Pinecone ─────────────────────────
 
-  const batchSize = 50;
+/**
+ * Build the Pinecone vector store from the PDF.
+ *
+ * @param {string} pdfPath - Path to the PDF file
+ */
+async function buildVectorStore(pdfPath) {
+  // ── Get current Pinecone state ──
+  const indexStats = await pineconeIndex.describeIndexStats();
+  const currentCount = indexStats.totalRecordCount ?? 0;
+  console.log(`\n📐 Building PDF vector store...`);
+  console.log(`   📊 Pinecone index currently holds ${currentCount} vectors.`);
 
-  for (let i = 0; i < entities.length; i += batchSize) {
-    const batch = entities.slice(i, i + batchSize);
+  // ── Parse PDF into chunks ──
+  const chunks = await chunkPDF(pdfPath);
+  console.log(`\n   Total chunks to embed: ${chunks.length}`);
+
+  // ── Resume support ──
+  if (currentCount >= chunks.length) {
+    console.log(`   ⏭️  All ${chunks.length} chunks already in Pinecone — skipping.`);
+    console.log(`\n✅ Vector store up to date! Total vectors: ${currentCount}`);
+    return;
+  }
+
+  let startFrom = 0;
+  if (currentCount > 0) {
+    console.log(`   ⏭️  Resuming from chunk ${currentCount} (${currentCount} already indexed).`);
+    startFrom = currentCount;
+  }
+
+  const remainingChunks = chunks.slice(startFrom);
+  const batchSize = 20; // smaller batch — each chunk is embedded one-by-one
+  let upsertedTotal = 0;
+
+  for (let i = 0; i < remainingChunks.length; i += batchSize) {
+    const batch = remainingChunks.slice(i, i + batchSize);
     const batchNum = Math.floor(i / batchSize) + 1;
-    const totalBatches = Math.ceil(entities.length / batchSize);
+    const totalBatches = Math.ceil(remainingChunks.length / batchSize);
 
-    console.log(`   📦 Embedding batch ${batchNum}/${totalBatches}...`);
+    console.log(`\n   📦 Batch ${batchNum}/${totalBatches} — embedding ${batch.length} chunks...`);
 
-    // Create clean texts
-    const texts = batch.map((entity) => createEmbeddingText(entity));
+    // Embed each chunk one at a time (Gemini embedding is single-text)
+    const records = [];
+    for (const chunk of batch) {
+      try {
+        const values = await embedText(chunk.text);
+        if (!values || values.length === 0) {
+          console.warn(`   ⚠️  Chunk ${chunk.chunkIndex}: empty vector — skipping`);
+          continue;
+        }
+        records.push({
+          id: `chunk-${String(chunk.chunkIndex).padStart(4, "0")}`,
+          values: Array.from(values), // ensure plain JS Array
+          metadata: {
+            text: chunk.text.slice(0, 2000), // Pinecone metadata cap
+            chunkIndex: chunk.chunkIndex,
+            charCount: chunk.text.length,
+          },
+        });
+      } catch (err) {
+        console.warn(`   ⚠️  Chunk ${chunk.chunkIndex} embedding failed: ${err.message}`);
+      }
+      // Small delay between embed calls to respect rate limits
+      await new Promise((r) => setTimeout(r, 150));
+    }
 
-    // Get 768-dim vectors from Gemini
-    const vectors = await embedTexts(texts);
+    if (records.length === 0) {
+      console.warn(`   ⚠️  Batch ${batchNum}: no valid records — skipping upsert`);
+      continue;
+    }
 
-    // Prepare Pinecone records
-    const records = batch.map((entity, idx) => ({
-      id: entity.movie.title.replace(/\s+/g, "-").toLowerCase(),
-      values: vectors[idx],
-      metadata: {
-        title: entity.movie.title,
-        year: entity.movie.year,
-        director: entity.director.name,
-        genres: entity.genres.join(", "),
-        themes: entity.themes.join(", "),
-        actors: entity.actors.join(", "),
-        text: texts[idx],
-      },
-    }));
+    // Upsert to Pinecone — MUST use { records: [...] } format (Pinecone v7 API)
+    await pineconeIndex.upsert({ records });
+    upsertedTotal += records.length;
+    console.log(`   ✅ Upserted ${records.length} chunks (total so far: ${upsertedTotal})`);
 
-    // Upsert (update + insert) to Pinecone
-    await pineconeIndex.upsert(records);
-
-    if (i + batchSize < entities.length) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
+    // Pause between batches
+    if (i + batchSize < remainingChunks.length) {
+      await new Promise((r) => setTimeout(r, 500));
     }
   }
 
-  const stats = await pineconeIndex.describeIndexStats();
-  console.log(
-    `\n✅ Vector store built! Total vectors: ${stats.totalRecordCount}`,
-  );
+  const finalStats = await pineconeIndex.describeIndexStats();
+  console.log(`\n✅ Vector store built! Total vectors: ${finalStats.totalRecordCount}`);
 }
 
-export { buildVectorStore, createEmbeddingText };
+export { buildVectorStore, chunkPDF };

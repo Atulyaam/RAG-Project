@@ -8,11 +8,11 @@
 // =====================================================================
 
 import readline from "readline";
-import { classifyQuery } from "./9_queryClassifier.js";
+import { classifyQuery } from "./09_queryClassifier.js";
 import { handleFactualQuery } from "./11_factualHandler.js";
 import { handleSimilarityQuery } from "./12_similarityHandler.js";
 import { handleDescriptiveQuery } from "./14_descriptiveHandler.js";
-import { closeConnections } from "./2_config.js";
+import { closeConnections } from "./02_config.js";
 
 async function processQuery(query) {
   console.log("\n─────────────────────────────────────────");

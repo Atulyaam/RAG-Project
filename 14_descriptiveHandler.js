@@ -20,7 +20,7 @@
 //   "James Cameron is a director known for Titanic, Avatar, Aliens..."
 // =====================================================================
 
-import { llm, embedText, pineconeIndex } from "./2_config.js";
+import { llm, embedText, pineconeIndex, extractText } from "./02_config.js";
 
 /**
  * Extract the entity name from the query.
@@ -42,14 +42,7 @@ Examples:
     { role: "human", content: query },
   ]);
 
-  let result = response.content;
-  if (Array.isArray(result)) {
-    result = result
-      .filter((block) => typeof block === "string" || block.type === "text")
-      .map((block) => (typeof block === "string" ? block : block.text))
-      .join("\n");
-  }
-  return result.trim();
+  return extractText(response.content);
 }
 
 /**
@@ -73,43 +66,30 @@ async function handleDescriptiveQuery(query) {
     return `I couldn't find any information about "${entityName}" in the movie database.`;
   }
 
-  // Step 3: Build context from Pinecone metadata
-  // Each match has: title, year, director, genres, themes, actors
-  const context = searchResults.matches.map((m) => ({
-    title: m.metadata.title,
-    year: m.metadata.year,
-    director: m.metadata.director,
-    genres: m.metadata.genres,
-    themes: m.metadata.themes,
-    actors: m.metadata.actors,
-    score: m.score.toFixed(3),
-  }));
+  // Step 3: Build context from Pinecone chunk text
+  // Each match now contains the raw PDF chunk text
+  const context = searchResults.matches
+    .map((m) => m.metadata?.text ?? "")
+    .filter((t) => t.length > 0);
 
-  console.log(`   ✅ Found ${context.length} related entries`);
+  console.log(`   ✅ Found ${context.length} relevant passages`);
 
   // Step 4: LLM synthesizes a natural answer
   const prompt = `You are a movie expert.
 
 The user asked: "${query}"
 
-Here is relevant data from our movie database:
-${JSON.stringify(context, null, 2)}
+Here are the most relevant passages from our movie database:
+${context.map((t, i) => `[${i + 1}] ${t}`).join("\n\n")}
 
-Using ONLY the data above, provide a clear and informative answer.
-If the entity appears as a director, actor, or in movie metadata — describe their work.
+Using ONLY the passages above, provide a clear and informative answer.
+If the entity appears as a director, actor, or movie title — describe their work based on the passages.
 Do NOT mention databases, scores, vectors, or technical terms.
-If the data doesn't contain enough info, say so honestly.`;
+If the passages don't contain enough info, say so honestly.`;
 
   const response = await llm.invoke([{ role: "human", content: prompt }]);
 
-  let answer = response.content;
-  if (Array.isArray(answer)) {
-    answer = answer
-      .filter((block) => typeof block === "string" || block.type === "text")
-      .map((block) => (typeof block === "string" ? block : block.text))
-      .join("\n");
-  }
-  return answer.trim();
+  return extractText(response.content);
 }
 
 export { handleDescriptiveQuery };

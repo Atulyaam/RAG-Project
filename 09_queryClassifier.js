@@ -8,7 +8,7 @@
 // SIMILARITY → "Movies like Inception"    → uses Pinecone (vectors) + Neo4j
 // =====================================================================
 
-import { llm } from "./2_config.js";
+import { llm, extractText } from "./02_config.js";
 
 const CLASSIFIER_PROMPT = `You are a query classifier for a movie knowledge graph.
 
@@ -31,24 +31,15 @@ async function classifyQuery(query) {
     { role: "human", content: query },
   ]);
 
-  let raw = response.content;
-  // Gemini 2.5 thinking models return array: [{type:"thinking",...}, {type:"text", text:"..."}]
-  if (Array.isArray(raw)) {
-    raw = raw
-      .filter((block) => typeof block === "string" || block.type === "text")
-      .map((block) => (typeof block === "string" ? block : block.text))
-      .join("\n");
-  }
-  raw = raw
-    .trim()
-    .replace(/```json\n?/g, "")
-    .replace(/```\n?/g, "")
-    .trim();
-
+  let raw;
   try {
+    raw = extractText(response.content)
+      .replace(/```json\n?/g, "")
+      .replace(/```\n?/g, "")
+      .trim();
     return JSON.parse(raw);
   } catch (err) {
-    console.warn("⚠️ Classification failed, defaulting to factual");
+    console.warn("⚠️ Classification failed, defaulting to factual:", err.message);
     return { type: "factual", reasoning: "Default fallback" };
   }
 }

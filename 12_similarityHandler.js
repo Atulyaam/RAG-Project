@@ -21,7 +21,7 @@
 //   Neo4j is for FACTUAL queries (who directed X, count of Y, etc.)
 // =====================================================================
 
-import { llm, embedText, pineconeIndex } from "./2_config.js";
+import { llm, embedText, pineconeIndex, extractText } from "./02_config.js";
 
 /**
  * Extract the movie name from the user's query.
@@ -47,15 +47,7 @@ If no specific movie is mentioned, return exactly: NONE`,
     { role: "human", content: query },
   ]);
 
-  let result = response.content;
-  if (Array.isArray(result)) {
-    result = result
-      .filter((block) => typeof block === "string" || block.type === "text")
-      .map((block) => (typeof block === "string" ? block : block.text))
-      .join("\n");
-  }
-  result = result.trim();
-  return result === "NONE" ? null : result;
+  return extractText(response.content) === "NONE" ? null : extractText(response.content);
 }
 
 /**
@@ -128,16 +120,14 @@ async function handleSimilarityQuery(query) {
 
   console.log(`   ✅ Got ${candidates.length} candidates`);
 
-  // Step 3: Build candidate list with metadata (already in Pinecone — no Neo4j needed!)
-  const candidateList = candidates.map((m) => ({
-    title: m.metadata.title,
-    year: m.metadata.year,
-    director: m.metadata.director,
-    genres: m.metadata.genres,
-    themes: m.metadata.themes,
-    actors: m.metadata.actors,
-    score: m.score.toFixed(3),
-  }));
+  // Step 3: Build candidate list from PDF chunk text
+  // Each Pinecone result now contains the raw PDF chunk text
+  const candidateList = candidates
+    .map((m) => ({
+      score: m.score?.toFixed(3),
+      text: m.metadata?.text ?? "",
+    }))
+    .filter((c) => c.text.length > 0);
 
   // Step 4: LLM picks top 10 with intelligent reasoning
   console.log("   🤖 LLM selecting top 10...");
@@ -148,16 +138,13 @@ async function handleSimilarityQuery(query) {
     // Mode A: We know the source movie — compare against it
     prompt = `You are a movie recommendation expert.
 
-The user wants movies similar to: "${sourceMovie.title}" (${sourceMovie.year})
-  - Genres: ${sourceMovie.genres}
-  - Themes: ${sourceMovie.themes}
-  - Director: ${sourceMovie.director}
-  - Actors: ${sourceMovie.actors}
+The user wants movies similar to: "${movieName}"
 
-Here are ${candidateList.length} candidate movies from our database:
-${JSON.stringify(candidateList, null, 2)}
+Here are ${candidateList.length} relevant passages from our movie database:
+${candidateList.map((c, i) => `[${i + 1}] ${c.text}`).join("\n\n")}
 
-Pick the 10 BEST matches. Rank them by how well they match in:
+Based on these passages, pick the 10 BEST movies that are most similar to "${movieName}".
+Rank them by:
 1. Genre overlap (most important)
 2. Theme similarity
 3. Same director or actors (bonus)
@@ -171,24 +158,17 @@ Format as a numbered list.`;
 
 The user asked: "${query}"
 
-Here are ${candidateList.length} candidate movies:
-${JSON.stringify(candidateList, null, 2)}
+Here are ${candidateList.length} relevant passages from our movie database:
+${candidateList.map((c, i) => `[${i + 1}] ${c.text}`).join("\n\n")}
 
-Pick the 10 BEST matches for what the user is looking for.
+Based on these passages, pick the 10 BEST movies that match what the user is looking for.
 For each pick, explain in 1-2 sentences WHY it fits.
 Do NOT mention scores, vectors, databases, or technical terms.
 Format as a numbered list.`;
   }
 
   const response = await llm.invoke([{ role: "human", content: prompt }]);
-  let answer = response.content;
-  if (Array.isArray(answer)) {
-    answer = answer
-      .filter((block) => typeof block === "string" || block.type === "text")
-      .map((block) => (typeof block === "string" ? block : block.text))
-      .join("\n");
-  }
-  return answer.trim();
+  return extractText(response.content);
 }
 
 export { handleSimilarityQuery };

@@ -9,7 +9,7 @@
 // Plan: [traversal(Actor→Movie), traversal(Movie→Award), filter(Oscar), project(Actor.name)]
 // =====================================================================
 
-import { llm } from "./2_config.js";
+import { llm, extractText } from "./02_config.js";
 
 const PLANNER_PROMPT = `You are a query planner for a movie knowledge graph.
 
@@ -64,24 +64,14 @@ async function createQueryPlan(query) {
     { role: "human", content: query },
   ]);
 
-  let raw = response.content;
-  // Gemini 2.5 thinking models return array: [{type:"thinking",...}, {type:"text", text:"..."}]
-  if (Array.isArray(raw)) {
-    raw = raw
-      .filter((block) => typeof block === "string" || block.type === "text")
-      .map((block) => (typeof block === "string" ? block : block.text))
-      .join("\n");
-  }
-  raw = raw
-    .trim()
-    .replace(/```json\n?/g, "")
-    .replace(/```\n?/g, "")
-    .trim();
-
   try {
+    const raw = extractText(response.content)
+      .replace(/```json\n?/g, "")
+      .replace(/```\n?/g, "")
+      .trim();
     return JSON.parse(raw);
   } catch (err) {
-    console.error("❌ Failed to parse plan:", raw.substring(0, 300));
+    console.error("❌ Failed to parse plan:", err.message);
     throw new Error("Query planning failed. Please rephrase your question.");
   }
 }
